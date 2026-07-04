@@ -179,3 +179,4 @@ pyrightconfig.json
 dist
 tests
 src
+.claude/

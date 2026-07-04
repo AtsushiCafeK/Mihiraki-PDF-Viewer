@@ -23,7 +23,8 @@ from PIL import Image
 import fitz  # PyMuPDF
 
 from PySide6.QtCore import (
-    Qt, QThread, Signal, QCoreApplication, QPoint, QSettings
+    Qt, QThread, Signal, QCoreApplication, QPoint, QSettings,
+    QTimer, QSize, QMimeData, QByteArray
 )
 from PySide6.QtGui import (
     QAction, QImage, QPixmap, QPainter, QIcon, QShortcut, QKeySequence
@@ -34,14 +35,15 @@ from PySide6.QtWidgets import (
     QMessageBox, QDockWidget, QTreeWidget, QTreeWidgetItem,
     QGraphicsView, QGraphicsScene, QGraphicsPixmapItem, QToolButton,
     QDialog, QFormLayout, QLineEdit, QCheckBox, QSpinBox,
-    QPushButton, QTextEdit, QProgressBar, QProgressDialog
+    QPushButton, QTextEdit, QProgressBar, QProgressDialog,
+    QListWidget, QListWidgetItem, QListView, QAbstractItemView, QMenu
 )
 
 # =============================
 # App Identity
 # =============================
 APP_NAME = "Mihiraki"
-APP_VERSION = "1.0.9"
+APP_VERSION = "1.1.0"
 
 WINDOWS_APP_ID = "jp.it-libero.mihiraki"
 APP_ICON_REL = "assets/mihiraki.ico"
@@ -64,6 +66,13 @@ SUMMARY_MAX_PAGES = 5000
 # Export PNG quality
 # =============================
 EXPORT_PNG_SCALE = 2.0  # 2.0〜3.0あたりが実用的。重いPDFなら2.0推奨
+
+# =============================
+# Page thumbnails
+# =============================
+THUMB_WIDTH = 140                 # サムネールの論理幅（px）
+THUMB_RENDER_INTERVAL_MS = 15     # 逐次レンダリングの間隔
+PAGES_MIME = "application/x-mihiraki-pdf-pages"  # ページコピペ用クリップボード形式
 
 # =============================
 # Ollama defaults
@@ -89,6 +98,7 @@ KEY_VIEW_RTL_NAV = "rtl_nav"
 KEY_VIEW_ZOOM_MODE = "zoom_mode"
 KEY_VIEW_ZOOM_FACTOR = "zoom_factor"
 KEY_VIEW_TOC = "toc"
+KEY_VIEW_PAGES = "pages_panel"
 
 
 def set_appusermodel_id(app_id: str):
@@ -207,10 +217,12 @@ class SummarizeWorker(QThread):
         model: str,
         use_vision: bool,
         batch_pages: int,
+        pdf_bytes: Optional[bytes] = None,
         parent=None
     ):
         super().__init__(parent)
         self.pdf_path = pdf_path
+        self.pdf_bytes = pdf_bytes  # 未保存の編集内容を要約する場合に使用
         self.start_page = start_page
         self.end_page = end_page
         self.ollama_host = ollama_host
@@ -311,8 +323,12 @@ class SummarizeWorker(QThread):
             self.progress.emit(0, "PDFを開いています…")
             self._check_cancel()
 
-            pdfium_doc = pdfium.PdfDocument(self.pdf_path)
-            text_doc = fitz.open(self.pdf_path)
+            if self.pdf_bytes is not None:
+                pdfium_doc = pdfium.PdfDocument(self.pdf_bytes)
+                text_doc = fitz.open(stream=self.pdf_bytes, filetype="pdf")
+            else:
+                pdfium_doc = pdfium.PdfDocument(self.pdf_path)
+                text_doc = fitz.open(self.pdf_path)
 
             partials: list[str] = []
             total_batches = (page_count_to_process + self.batch_pages - 1) // self.batch_pages
@@ -581,6 +597,209 @@ class ClickNavGraphicsView(QGraphicsView):
         super().mouseReleaseEvent(event)
 
 
+class PageThumbnailList(QListWidget):
+    """
+    ページサムネール一覧（Acrobat風サイドビュー）。
+    - クリックでページ移動
+    - ドラッグ＆ドロップで並べ替え（複数選択可）
+    - Ctrl+C / Ctrl+X / Ctrl+V でページのコピー/切り取り/貼り付け（タブ間も可）
+    - Delete でページ削除、右クリックメニューで回転など
+    - エクスプローラーからPDFファイルをドロップするとその位置にページ挿入
+    実際のPDF編集は行わず、操作をシグナルで PdfTab に通知する。
+    """
+    reorder_requested = Signal(list)   # 新しいページ順（旧行インデックスの並び）
+    delete_requested = Signal(list)    # 削除する行のリスト
+    rotate_requested = Signal(list, int)  # (行のリスト, ±90)
+    copy_requested = Signal(list)
+    cut_requested = Signal(list)
+    paste_requested = Signal(int)      # 挿入位置（行）
+    files_dropped = Signal(list, int)  # (PDFパスのリスト, 挿入位置)
+    page_activated = Signal(int)
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setViewMode(QListView.ViewMode.IconMode)
+        self.setFlow(QListView.Flow.TopToBottom)
+        self.setWrapping(False)
+        self.setResizeMode(QListView.ResizeMode.Adjust)
+        # 注意: Movement.Static にすると Qt が dragEnabled と viewport の
+        # acceptDrops を無効化し、D&Dが一切届かなくなる（Snapを使うこと）
+        self.setMovement(QListView.Movement.Snap)
+        self.setIconSize(QSize(THUMB_WIDTH, int(THUMB_WIDTH * 1.45)))
+        self.setSpacing(8)
+        self.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
+        self.setDragDropMode(QAbstractItemView.DragDropMode.DragDrop)
+        self.setDefaultDropAction(Qt.DropAction.MoveAction)
+        self.setAcceptDrops(True)
+        self.setDragEnabled(True)
+        self.viewport().setAcceptDrops(True)
+        self.setToolTip(
+            "ページサムネール\n"
+            "クリック: ページ移動 / ドラッグ: 並べ替え\n"
+            "Ctrl+C/X/V: コピー/切り取り/貼り付け（別タブへも可）\n"
+            "Delete: 削除 / 右クリック: メニュー\n"
+            "PDFファイルのドロップ: その位置にページ挿入"
+        )
+        self.itemClicked.connect(self._on_item_clicked)
+
+    # ---- helpers ----
+    def _selected_rows(self) -> list[int]:
+        return sorted(self.row(it) for it in self.selectedItems())
+
+    def _paste_row(self) -> int:
+        rows = self._selected_rows()
+        return (rows[-1] + 1) if rows else self.count()
+
+    def renumber(self):
+        for i in range(self.count()):
+            self.item(i).setText(str(i + 1))
+
+    def apply_permutation(self, order: list[int]):
+        """並べ替え適用後に、アイコンを新しい順序へ組み替える（再レンダリング不要）。"""
+        icons = [self.item(r).icon() for r in range(self.count())]
+        self.blockSignals(True)
+        self.clear()
+        for new_row, old_row in enumerate(order):
+            self.addItem(QListWidgetItem(icons[old_row], str(new_row + 1)))
+        self.blockSignals(False)
+
+    def sync_current(self, row: int):
+        """ビューア側のページ移動に選択を追従させる（複数選択中は乱さない）。"""
+        if row < 0 or row >= self.count():
+            return
+        if len(self.selectedItems()) > 1:
+            return
+        if self.currentRow() != row:
+            self.blockSignals(True)
+            self.setCurrentRow(row)
+            self.blockSignals(False)
+        item = self.item(row)
+        if item is not None:
+            self.scrollToItem(item)
+
+    def _on_item_clicked(self, item: QListWidgetItem):
+        self.page_activated.emit(self.row(item))
+
+    # ---- drag & drop ----
+    @staticmethod
+    def _pdf_paths_from_mime(md) -> list[str]:
+        if md is None or not md.hasUrls():
+            return []
+        return [u.toLocalFile() for u in md.urls()
+                if u.isLocalFile() and u.toLocalFile().lower().endswith(".pdf")]
+
+    def dragEnterEvent(self, event):
+        if self._pdf_paths_from_mime(event.mimeData()) or event.source() is self:
+            event.acceptProposedAction()
+        else:
+            event.ignore()
+
+    def dragMoveEvent(self, event):
+        super().dragMoveEvent(event)
+        if self._pdf_paths_from_mime(event.mimeData()) or event.source() is self:
+            event.acceptProposedAction()
+
+    def _drop_row(self, pos: QPoint) -> int:
+        item = self.itemAt(pos)
+        if item is None:
+            return self.count()
+        row = self.row(item)
+        rect = self.visualItemRect(item)
+        if pos.y() > rect.center().y():
+            row += 1
+        return row
+
+    def dropEvent(self, event):
+        # CopyActionで受理する:
+        # - MoveActionのままだとQAbstractItemViewがドラッグ元アイテムを自動削除する
+        # - エクスプローラーからのD&Dで元ファイルが移動扱いになるのを防ぐ
+        # 実処理はドラッグのイベントループが抜けてから行う（singleShotで遅延）
+        pos = event.position().toPoint()
+        paths = self._pdf_paths_from_mime(event.mimeData())
+        if paths:
+            event.setDropAction(Qt.DropAction.CopyAction)
+            event.accept()
+            row = self._drop_row(pos)
+            QTimer.singleShot(0, lambda: self.files_dropped.emit(paths, row))
+            return
+        if event.source() is self:
+            event.setDropAction(Qt.DropAction.CopyAction)
+            event.accept()
+            rows = self._selected_rows()
+            if not rows:
+                return
+            target = self._drop_row(pos)
+            n = self.count()
+            selected = set(rows)
+            remaining = [r for r in range(n) if r not in selected]
+            insert_at = target - sum(1 for r in rows if r < target)
+            insert_at = max(0, min(len(remaining), insert_at))
+            new_order = remaining[:insert_at] + rows + remaining[insert_at:]
+            if new_order != list(range(n)):
+                QTimer.singleShot(0, lambda: self.reorder_requested.emit(new_order))
+            return
+        event.ignore()
+
+    # ---- keyboard ----
+    def keyPressEvent(self, event):
+        if event.matches(QKeySequence.StandardKey.Copy):
+            rows = self._selected_rows()
+            if rows:
+                self.copy_requested.emit(rows)
+            return
+        if event.matches(QKeySequence.StandardKey.Cut):
+            rows = self._selected_rows()
+            if rows:
+                self.cut_requested.emit(rows)
+            return
+        if event.matches(QKeySequence.StandardKey.Paste):
+            self.paste_requested.emit(self._paste_row())
+            return
+        if event.matches(QKeySequence.StandardKey.Delete):
+            rows = self._selected_rows()
+            if rows:
+                self.delete_requested.emit(rows)
+            return
+        super().keyPressEvent(event)
+
+    # ---- context menu ----
+    def contextMenuEvent(self, event):
+        rows = self._selected_rows()
+        menu = QMenu(self)
+        act_copy = menu.addAction("コピー\tCtrl+C")
+        act_cut = menu.addAction("切り取り\tCtrl+X")
+        act_paste = menu.addAction("貼り付け\tCtrl+V")
+        menu.addSeparator()
+        act_del = menu.addAction("削除\tDelete")
+        menu.addSeparator()
+        act_rot_r = menu.addAction("右へ90°回転")
+        act_rot_l = menu.addAction("左へ90°回転")
+
+        has_sel = bool(rows)
+        for a in (act_copy, act_cut, act_del, act_rot_r, act_rot_l):
+            a.setEnabled(has_sel)
+        md = QApplication.clipboard().mimeData()
+        act_paste.setEnabled(bool(md and md.hasFormat(PAGES_MIME)))
+
+        chosen = menu.exec(event.globalPos())
+        if chosen is None:
+            return
+        if chosen is act_copy:
+            self.copy_requested.emit(rows)
+        elif chosen is act_cut:
+            self.cut_requested.emit(rows)
+        elif chosen is act_paste:
+            item = self.itemAt(self.viewport().mapFromGlobal(event.globalPos()))
+            at = (self.row(item) + 1) if item is not None else self.count()
+            self.paste_requested.emit(at)
+        elif chosen is act_del:
+            self.delete_requested.emit(rows)
+        elif chosen is act_rot_r:
+            self.rotate_requested.emit(rows, 90)
+        elif chosen is act_rot_l:
+            self.rotate_requested.emit(rows, -90)
+
+
 class PdfTab(QWidget):
     """
     Spread:
@@ -590,13 +809,19 @@ class PdfTab(QWidget):
       - 見開きの左右配置を反転（右綴じ/左綴じ表現）
     RTL Nav:
       - RTL時に操作方向も反転（紙の感覚に近づけるオプション）
+    編集:
+      - fitz_doc（PyMuPDF）を編集の実体とし、編集後に pdfium_doc をメモリから再構築する
     """
+    edited = Signal()  # 編集/保存で dirty 状態が変わったときに通知
+
     def __init__(self, path: str, parent=None):
         super().__init__(parent)
         self.path = path
 
         self.pdfium_doc: Optional[pdfium.PdfDocument] = None
-        self.toc_doc: Optional[fitz.Document] = None
+        self.fitz_doc: Optional[fitz.Document] = None
+        self._pdf_bytes: Optional[bytes] = None
+        self.dirty = False
 
         self.page_index = 0
         self.zoom_factor = 1.0
@@ -651,6 +876,24 @@ class PdfTab(QWidget):
         self.toc_tree.setHeaderHidden(True)
         self.toc_tree.setToolTip("目次（PDFに目次がある場合に表示されます）。\nクリックでページ移動します。")
         self.toc_tree.itemClicked.connect(self._on_toc_clicked)
+
+        # ページサムネール（MainWindowのドックに表示される）
+        self.thumb_list = PageThumbnailList(self)
+        self.thumb_list.page_activated.connect(self.go_to_page)
+        self.thumb_list.reorder_requested.connect(self.reorder_pages)
+        self.thumb_list.delete_requested.connect(self.delete_pages)
+        self.thumb_list.rotate_requested.connect(self.rotate_pages)
+        self.thumb_list.copy_requested.connect(self.copy_pages)
+        self.thumb_list.cut_requested.connect(self.cut_pages)
+        self.thumb_list.paste_requested.connect(self.paste_pages)
+        self.thumb_list.files_dropped.connect(self.insert_pdf_files)
+
+        self._thumb_pending: list[int] = []
+        self._thumb_placeholder: Optional[QPixmap] = None
+        self._thumb_timer = QTimer(self)
+        self._thumb_timer.setInterval(THUMB_RENDER_INTERVAL_MS)
+        self._thumb_timer.timeout.connect(self._render_next_thumb)
+        self.thumb_list.verticalScrollBar().valueChanged.connect(self._on_thumb_scrolled)
 
         self.view.verticalScrollBar().valueChanged.connect(self._on_scroll_bar_changed)
 
@@ -799,6 +1042,7 @@ class PdfTab(QWidget):
             self.slider.setValue(best)
             self.slider.blockSignals(False)
             self._update_nav_buttons()
+            self.thumb_list.sync_current(best)
 
         self._update_page_label([best])
 
@@ -850,27 +1094,32 @@ class PdfTab(QWidget):
         return next_start
 
     def close_docs(self):
+        self._thumb_timer.stop()
         try:
-            if self.toc_doc is not None:
-                self.toc_doc.close()
+            if self.fitz_doc is not None:
+                self.fitz_doc.close()
         except Exception:
             pass
-        self.toc_doc = None
+        self.fitz_doc = None
         self.pdfium_doc = None
+        self._pdf_bytes = None
 
     def page_count(self) -> int:
         return len(self.pdfium_doc) if self.pdfium_doc is not None else 0
 
     def _load_documents(self, path: str):
+        # 編集・保存をファイルロックなしで行うため、メモリ上のバイト列から開く
         try:
-            self.pdfium_doc = pdfium.PdfDocument(path)
+            data = Path(path).read_bytes()
+            self.pdfium_doc = pdfium.PdfDocument(data)
         except Exception as e:
             raise RuntimeError(f"PDFiumでPDFを開けません: {path}\n{e}")
+        self._pdf_bytes = data
 
         try:
-            self.toc_doc = fitz.open(path)
+            self.fitz_doc = fitz.open(stream=data, filetype="pdf")
         except Exception:
-            self.toc_doc = None
+            self.fitz_doc = None  # 表示のみ可（編集・目次は無効）
 
         n = self.page_count()
         if n <= 0:
@@ -884,15 +1133,16 @@ class PdfTab(QWidget):
 
         self.page_index = 0
         self._build_toc()
+        self._rebuild_thumbnails()
         self._update_nav_buttons()
         self.render_current_page()
 
     def _build_toc(self):
         self.toc_tree.clear()
-        if self.toc_doc is None:
+        if self.fitz_doc is None:
             return
         try:
-            toc_raw = self.toc_doc.get_toc(simple=True)
+            toc_raw = self.fitz_doc.get_toc(simple=True)
         except Exception:
             toc_raw = []
 
@@ -961,6 +1211,7 @@ class PdfTab(QWidget):
             self.slider.blockSignals(False)
 
         self._update_nav_buttons()
+        self.thumb_list.sync_current(page_index)
 
         if self.scroll_mode:
             self._scroll_to_page(page_index)
@@ -1144,6 +1395,291 @@ class PdfTab(QWidget):
         elif self.zoom_mode in ("fit_page", "fit_width"):
             self.render_current_page()
 
+    # =============================
+    # ページサムネール
+    # =============================
+    def _placeholder_pixmap(self) -> QPixmap:
+        if self._thumb_placeholder is None:
+            try:
+                pw, ph = self._page_size_points(0)
+                aspect = ph / max(1.0, pw)
+            except Exception:
+                aspect = 1.414  # A4縦
+            w = THUMB_WIDTH
+            h = max(1, int(w * aspect))
+            pix = QPixmap(w, h)
+            pix.fill(Qt.GlobalColor.lightGray)
+            self._thumb_placeholder = pix
+        return self._thumb_placeholder
+
+    def _make_thumb_item(self, row: int) -> QListWidgetItem:
+        return QListWidgetItem(QIcon(self._placeholder_pixmap()), str(row + 1))
+
+    def _rebuild_thumbnails(self):
+        self._thumb_timer.stop()
+        self._thumb_placeholder = None
+        self.thumb_list.clear()
+        n = self.page_count()
+        for i in range(n):
+            self.thumb_list.addItem(self._make_thumb_item(i))
+        self._thumb_pending = list(range(n))
+        if self._thumb_pending:
+            self._thumb_timer.start()
+
+    def _pick_next_thumb_row(self) -> int:
+        # 可視範囲のページを優先してレンダリングする
+        vp = self.thumb_list.viewport().rect()
+        for row in self._thumb_pending:
+            item = self.thumb_list.item(row)
+            if item is not None and self.thumb_list.visualItemRect(item).intersects(vp):
+                return row
+        return self._thumb_pending[0]
+
+    def _render_next_thumb(self):
+        if self.pdfium_doc is None or not self._thumb_pending:
+            self._thumb_timer.stop()
+            return
+        row = self._pick_next_thumb_row()
+        self._thumb_pending.remove(row)
+        if row < 0 or row >= min(self.thumb_list.count(), self.page_count()):
+            return
+        try:
+            dpr = max(1.0, float(self.thumb_list.devicePixelRatioF()))
+            pw, _ = self._page_size_points(row)
+            scale = (THUMB_WIDTH / max(1.0, pw)) * dpr
+            pil_img = self._render_page_pil(row, scale)
+            qpix = qpixmap_from_pil(pil_img)
+            qpix.setDevicePixelRatio(dpr)
+            item = self.thumb_list.item(row)
+            if item is not None:
+                item.setIcon(QIcon(qpix))
+        except Exception:
+            pass
+
+    def _on_thumb_scrolled(self, _value: int):
+        if self._thumb_pending and not self._thumb_timer.isActive():
+            self._thumb_timer.start()
+
+    def _queue_thumb_rows(self, rows: list[int]):
+        for r in rows:
+            if r not in self._thumb_pending:
+                self._thumb_pending.insert(0, r)
+        if self._thumb_pending:
+            self._thumb_timer.start()
+
+    # =============================
+    # ページ編集（結合・並べ替え・削除・回転）
+    # =============================
+    def _editable(self) -> bool:
+        if self.fitz_doc is None:
+            QMessageBox.warning(self, "編集できません",
+                                "このPDFはページ編集に対応していません（暗号化PDF等）。")
+            return False
+        return True
+
+    def _show_status(self, msg: str, ms: int = 3000):
+        win = self.window()
+        if isinstance(win, QMainWindow):
+            win.statusBar().showMessage(msg, ms)
+
+    def _after_edit(self, keep_page: int):
+        """fitz_doc への編集を pdfium/表示へ反映し、dirty にする。"""
+        assert self.fitz_doc is not None
+        data = self.fitz_doc.tobytes()
+        self._pdf_bytes = data
+        self.pdfium_doc = pdfium.PdfDocument(data)
+        self.cache.clear()
+
+        n = self.page_count()
+        self.slider.blockSignals(True)
+        self.slider.setMinimum(0)
+        self.slider.setMaximum(max(0, n - 1))
+        self.slider.blockSignals(False)
+
+        self.page_index = max(0, min(n - 1, int(keep_page)))
+        self.slider.blockSignals(True)
+        self.slider.setValue(self.page_index)
+        self.slider.blockSignals(False)
+
+        self._build_toc()
+        if self.scroll_mode:
+            self._init_scroll_scene()
+        else:
+            self.render_current_page()
+        self._update_nav_buttons()
+
+        if self._thumb_pending:
+            self._thumb_timer.start()
+
+        self.dirty = True
+        self.edited.emit()
+
+    def reorder_pages(self, order: list[int]):
+        if not self._editable():
+            return
+        n = self.page_count()
+        if sorted(order) != list(range(n)):
+            return
+        cur = self.page_index
+        self.fitz_doc.select(order)
+        self.thumb_list.apply_permutation(order)
+        old_to_new = {old: new for new, old in enumerate(order)}
+        self._thumb_pending = [old_to_new[r] for r in self._thumb_pending if r in old_to_new]
+        self._after_edit(keep_page=old_to_new.get(cur, 0))
+        self._show_status("ページを並べ替えました。")
+
+    def delete_pages(self, rows: list[int]):
+        if not self._editable():
+            return
+        n = self.page_count()
+        rows = sorted({r for r in rows if 0 <= r < n})
+        if not rows:
+            return
+        if len(rows) >= n:
+            QMessageBox.warning(self, "削除できません", "すべてのページを削除することはできません。")
+            return
+
+        self.fitz_doc.delete_pages(rows)
+
+        removed = set(rows)
+        for r in reversed(rows):
+            self.thumb_list.takeItem(r)
+        self.thumb_list.renumber()
+        self._thumb_pending = [
+            r - sum(1 for d in rows if d < r)
+            for r in self._thumb_pending if r not in removed
+        ]
+
+        keep = self.page_index - sum(1 for d in rows if d < self.page_index)
+        self._after_edit(keep_page=keep)
+        self._show_status(f"{len(rows)}ページを削除しました。")
+
+    def rotate_pages(self, rows: list[int], deg: int):
+        if not self._editable():
+            return
+        n = self.page_count()
+        rows = sorted({r for r in rows if 0 <= r < n})
+        if not rows:
+            return
+        for r in rows:
+            page = self.fitz_doc[r]
+            page.set_rotation((page.rotation + deg) % 360)
+        self._queue_thumb_rows(rows)
+        self._after_edit(keep_page=self.page_index)
+        self._show_status(f"{len(rows)}ページを回転しました。")
+
+    def _pages_to_pdf_bytes(self, rows: list[int]) -> bytes:
+        assert self.fitz_doc is not None
+        out = fitz.open()
+        try:
+            for r in rows:
+                out.insert_pdf(self.fitz_doc, from_page=r, to_page=r)
+            return out.tobytes()
+        finally:
+            out.close()
+
+    def copy_pages(self, rows: list[int]):
+        if self.fitz_doc is None or not rows:
+            return
+        try:
+            data = self._pages_to_pdf_bytes(rows)
+        except Exception as e:
+            QMessageBox.warning(self, "コピー失敗", f"ページをコピーできませんでした:\n{e}")
+            return
+        md = QMimeData()
+        md.setData(PAGES_MIME, QByteArray(data))
+        QApplication.clipboard().setMimeData(md)
+        self._show_status(f"{len(rows)}ページをコピーしました（別のタブにも貼り付けできます）。")
+
+    def cut_pages(self, rows: list[int]):
+        if self.fitz_doc is None or not rows:
+            return
+        self.copy_pages(rows)
+        self.delete_pages(rows)
+
+    def paste_pages(self, at_row: int):
+        md = QApplication.clipboard().mimeData()
+        if md is None or not md.hasFormat(PAGES_MIME):
+            self._show_status("貼り付けできるページがありません（サムネールをコピーしてください）。")
+            return
+        self._insert_pdf_bytes(bytes(md.data(PAGES_MIME)), at_row)
+
+    def _insert_pdf_bytes(self, data: bytes, at_row: int):
+        if not self._editable():
+            return
+        try:
+            src = fitz.open(stream=data, filetype="pdf")
+        except Exception as e:
+            QMessageBox.warning(self, "貼り付け失敗", f"ページを読み込めませんでした:\n{e}")
+            return
+        try:
+            count = self._insert_doc(src, at_row)
+        finally:
+            src.close()
+        if count > 0:
+            self._after_edit(keep_page=at_row)
+            self._show_status(f"{count}ページを挿入しました。")
+
+    def insert_pdf_files(self, paths: list[str], at_row: int):
+        if not self._editable():
+            return
+        total = 0
+        pos = at_row
+        for p in paths:
+            try:
+                src = fitz.open(p)
+            except Exception as e:
+                QMessageBox.warning(self, "挿入失敗", f"PDFを開けませんでした:\n{p}\n{e}")
+                continue
+            try:
+                count = self._insert_doc(src, pos)
+            finally:
+                src.close()
+            pos += count
+            total += count
+        if total > 0:
+            self._after_edit(keep_page=at_row)
+            self._show_status(f"{total}ページを挿入しました。")
+
+    def _insert_doc(self, src: fitz.Document, at_row: int) -> int:
+        """fitz_doc の at_row 位置に src の全ページを挿入し、サムネール欄も更新する。"""
+        assert self.fitz_doc is not None
+        n = self.page_count()
+        at_row = max(0, min(n, int(at_row)))
+        count = src.page_count
+        if count <= 0:
+            return 0
+        if at_row >= n:
+            self.fitz_doc.insert_pdf(src)
+        else:
+            self.fitz_doc.insert_pdf(src, start_at=at_row)
+
+        for i in range(count):
+            self.thumb_list.insertItem(at_row + i, self._make_thumb_item(at_row + i))
+        self.thumb_list.renumber()
+        self._thumb_pending = [r + count if r >= at_row else r for r in self._thumb_pending]
+        self._queue_thumb_rows(list(range(at_row, at_row + count)))
+        return count
+
+    # =============================
+    # 保存
+    # =============================
+    def save_to(self, path: Optional[str] = None) -> bool:
+        if self.fitz_doc is None:
+            QMessageBox.warning(self, "保存できません", "このPDFは保存に対応していません。")
+            return False
+        target = str(path or self.path)
+        try:
+            self.fitz_doc.save(target, garbage=3, deflate=True)
+        except Exception as e:
+            QMessageBox.critical(self, "保存失敗", f"保存できませんでした:\n{target}\n{e}")
+            return False
+        self.path = target
+        self.dirty = False
+        self.edited.emit()
+        self._show_status(f"保存しました: {target}")
+        return True
+
 
 class MainWindow(QMainWindow):
     def __init__(self, app_icon: Optional[QIcon] = None, settings: Optional[QSettings] = None):
@@ -1156,6 +1692,7 @@ class MainWindow(QMainWindow):
         _saved_rtl = self._settings.value(KEY_VIEW_RTL, False, type=bool)
         _saved_rtl_nav = self._settings.value(KEY_VIEW_RTL_NAV, False, type=bool)
         _saved_toc = self._settings.value(KEY_VIEW_TOC, True, type=bool)
+        _saved_pages = self._settings.value(KEY_VIEW_PAGES, True, type=bool)
         self._settings.endGroup()
 
         self.setWindowTitle(f"{APP_NAME} {APP_VERSION}")
@@ -1181,6 +1718,10 @@ class MainWindow(QMainWindow):
         self.toc_dock.setAllowedAreas(Qt.DockWidgetArea.LeftDockWidgetArea | Qt.DockWidgetArea.RightDockWidgetArea)
         self.addDockWidget(Qt.DockWidgetArea.LeftDockWidgetArea, self.toc_dock)
 
+        self.pages_dock = QDockWidget("ページ", self)
+        self.pages_dock.setAllowedAreas(Qt.DockWidgetArea.LeftDockWidgetArea | Qt.DockWidgetArea.RightDockWidgetArea)
+        self.addDockWidget(Qt.DockWidgetArea.LeftDockWidgetArea, self.pages_dock)
+
         tb = QToolBar("Main", self)
         tb.setMovable(False)
         self.addToolBar(tb)
@@ -1194,6 +1735,25 @@ class MainWindow(QMainWindow):
             status="PDFファイルを参照して開きます（タブで複数開けます）。"
         )
         tb.addAction(self.act_open)
+
+        self.act_save = QAction("Save", self)
+        self.act_save.setShortcut(QKeySequence.StandardKey.Save)
+        self.act_save.triggered.connect(self.save_pdf)
+        self._set_action_help(
+            self.act_save,
+            tooltip="編集内容を元のファイルへ上書き保存する（Ctrl+S）",
+            status="ページ編集の内容を元のPDFファイルへ上書き保存します。"
+        )
+        tb.addAction(self.act_save)
+
+        self.act_save_as = QAction("Save As", self)
+        self.act_save_as.triggered.connect(self.save_pdf_as)
+        self._set_action_help(
+            self.act_save_as,
+            tooltip="編集内容を別名のPDFファイルへ保存する",
+            status="ページ編集の内容を別名のPDFファイルとして保存します。"
+        )
+        tb.addAction(self.act_save_as)
 
         # (3) Export PNG
         self.act_export_png = QAction("Export PNG", self)
@@ -1248,6 +1808,18 @@ class MainWindow(QMainWindow):
             "PDFに目次（しおり）がある場合、目次パネルを表示します。"
         )
         tb.addAction(self.act_toc)
+
+        self.act_pages = QAction("Pages", self)
+        self.act_pages.setCheckable(True)
+        self.act_pages.setChecked(_saved_pages)
+        self.pages_dock.setVisible(_saved_pages)
+        self.act_pages.triggered.connect(self._toggle_pages)
+        self._set_action_help(
+            self.act_pages,
+            "ページサムネール一覧を表示する",
+            "ページサムネールを表示します。ドラッグで並べ替え、Ctrl+C/Vでページ結合、Deleteで削除できます。"
+        )
+        tb.addAction(self.act_pages)
 
         tb.addSeparator()
 
@@ -1310,6 +1882,8 @@ class MainWindow(QMainWindow):
         self._install_keyboard_navigation()
 
         self._refresh_toc_panel()
+        self._refresh_pages_panel()
+        self._update_save_actions()
 
         self._sum_worker: Optional[SummarizeWorker] = None
         self._sum_dialog: Optional[SummaryResultDialog] = None
@@ -1372,8 +1946,21 @@ class MainWindow(QMainWindow):
         self.toc_dock.setWidget(tab.toc_tree)
         self.toc_dock.setEnabled(True)
 
+    def _refresh_pages_panel(self):
+        tab = self.current_tab()
+        if tab is None:
+            self.pages_dock.setWidget(QWidget(self))
+            self.pages_dock.setEnabled(False)
+            return
+        self.pages_dock.setWidget(tab.thumb_list)
+        self.pages_dock.setEnabled(True)
+
     def _toggle_toc(self, checked: bool):
         self.toc_dock.setVisible(bool(checked))
+        self._save_view_settings()
+
+    def _toggle_pages(self, checked: bool):
+        self.pages_dock.setVisible(bool(checked))
         self._save_view_settings()
 
     def _toggle_spread(self, checked: bool):
@@ -1399,6 +1986,7 @@ class MainWindow(QMainWindow):
         self._settings.setValue(KEY_VIEW_RTL, self.act_rtl.isChecked())
         self._settings.setValue(KEY_VIEW_RTL_NAV, self.act_rtl_nav.isChecked())
         self._settings.setValue(KEY_VIEW_TOC, self.act_toc.isChecked())
+        self._settings.setValue(KEY_VIEW_PAGES, self.act_pages.isChecked())
         tab = self.current_tab()
         if tab is not None:
             self._settings.setValue(KEY_VIEW_ZOOM_MODE, tab.zoom_mode)
@@ -1447,6 +2035,7 @@ class MainWindow(QMainWindow):
         title = Path(path).name
         self.tabs.addTab(tab, title)
         self.tabs.setCurrentWidget(tab)
+        tab.edited.connect(lambda t=tab: self._on_tab_edited(t))
 
         self._settings.beginGroup(SETTINGS_GROUP_VIEW)
         tab.zoom_mode = self._settings.value(KEY_VIEW_ZOOM_MODE, "fit_page", type=str)
@@ -1459,20 +2048,93 @@ class MainWindow(QMainWindow):
         tab.set_scroll_mode(self.act_scroll.isChecked())
 
         self._refresh_toc_panel()
+        self._refresh_pages_panel()
+        self._update_save_actions()
         self._status.showMessage("PDFを開きました。", 2500)
+
+    def _on_tab_edited(self, tab: PdfTab):
+        idx = self.tabs.indexOf(tab)
+        if idx >= 0:
+            title = Path(tab.path).name + (" *" if tab.dirty else "")
+            self.tabs.setTabText(idx, title)
+        self._update_save_actions()
+
+    def _update_save_actions(self):
+        tab = self.current_tab()
+        self.act_save.setEnabled(tab is not None and tab.dirty)
+        self.act_save_as.setEnabled(tab is not None)
+
+    def save_pdf(self):
+        tab = self.current_tab()
+        if tab is None or not tab.dirty:
+            return
+        tab.save_to()
+
+    def save_pdf_as(self):
+        tab = self.current_tab()
+        if tab is None:
+            return
+        path, _ = QFileDialog.getSaveFileName(self, "名前を付けて保存", tab.path, "PDF Files (*.pdf)")
+        if not path:
+            return
+        if tab.save_to(path):
+            self._on_tab_edited(tab)
+
+    def _confirm_discard_tab(self, tab: PdfTab) -> bool:
+        """未保存タブを閉じてよいか確認する。閉じてよければ True。"""
+        ret = QMessageBox.question(
+            self,
+            "未保存の変更",
+            f"「{Path(tab.path).name}」には未保存の変更があります。保存しますか？",
+            QMessageBox.StandardButton.Save
+            | QMessageBox.StandardButton.Discard
+            | QMessageBox.StandardButton.Cancel,
+            QMessageBox.StandardButton.Save,
+        )
+        if ret == QMessageBox.StandardButton.Cancel:
+            return False
+        if ret == QMessageBox.StandardButton.Save:
+            return tab.save_to()
+        return True
 
     def _close_tab(self, idx: int):
         w = self.tabs.widget(idx)
+        if isinstance(w, PdfTab) and w.dirty:
+            if not self._confirm_discard_tab(w):
+                return
         self.tabs.removeTab(idx)
         if isinstance(w, PdfTab):
             w.close_docs()
         if w is not None:
             w.deleteLater()
         self._refresh_toc_panel()
+        self._refresh_pages_panel()
+        self._update_save_actions()
         self._status.showMessage("タブを閉じました。", 2000)
+
+    def closeEvent(self, event):
+        dirty_tabs = [
+            self.tabs.widget(i) for i in range(self.tabs.count())
+            if isinstance(self.tabs.widget(i), PdfTab) and self.tabs.widget(i).dirty
+        ]
+        if dirty_tabs:
+            names = "\n".join(f"・{Path(t.path).name}" for t in dirty_tabs)
+            ret = QMessageBox.question(
+                self,
+                "未保存の変更",
+                f"未保存の変更があります:\n{names}\n\n保存せずに終了しますか？",
+                QMessageBox.StandardButton.Discard | QMessageBox.StandardButton.Cancel,
+                QMessageBox.StandardButton.Cancel,
+            )
+            if ret != QMessageBox.StandardButton.Discard:
+                event.ignore()
+                return
+        super().closeEvent(event)
 
     def _on_tab_changed(self, _idx: int):
         self._refresh_toc_panel()
+        self._refresh_pages_panel()
+        self._update_save_actions()
         tab = self.current_tab()
         if tab is None:
             return
@@ -1509,11 +2171,10 @@ class MainWindow(QMainWindow):
         if not out_dir:
             return
 
-        pdf_path = tab.path
-        try:
-            doc = pdfium.PdfDocument(pdf_path)
-        except Exception as e:
-            QMessageBox.critical(self, "Export PNG", f"PDFを開けません:\n{e}")
+        # 編集中の内容（未保存を含む）をそのまま書き出す
+        doc = tab.pdfium_doc
+        if doc is None:
+            QMessageBox.critical(self, "Export PNG", "PDFを開けません。")
             return
 
         page_count = len(doc)
@@ -1591,8 +2252,17 @@ class MainWindow(QMainWindow):
         out.set_status(0, "開始準備…")
         out.show()
 
+        # 未保存の編集がある場合は、編集中の内容を要約対象にする
+        pdf_bytes: Optional[bytes] = None
+        if tab.dirty and tab.fitz_doc is not None:
+            try:
+                pdf_bytes = tab.fitz_doc.tobytes()
+            except Exception:
+                pdf_bytes = None
+
         worker = SummarizeWorker(
             pdf_path=tab.path,
+            pdf_bytes=pdf_bytes,
             start_page=start_page,
             end_page=end_page,
             ollama_host=host,
