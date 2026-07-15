@@ -24,7 +24,7 @@ import fitz  # PyMuPDF
 
 from PySide6.QtCore import (
     Qt, QThread, Signal, QCoreApplication, QPoint, QSettings,
-    QTimer, QSize, QMimeData, QByteArray
+    QTimer, QSize, QMimeData, QByteArray, QStandardPaths
 )
 from PySide6.QtGui import (
     QAction, QImage, QPixmap, QPainter, QIcon, QShortcut, QKeySequence
@@ -2284,6 +2284,36 @@ class MainWindow(QMainWindow):
         worker.start()
 
 
+def settings_file_path() -> Path:
+    """
+    settings.ini の格納先。
+    カレントユーザーの AppData 配下（例: C:/Users/<user>/AppData/Roaming/IT-Libero/Mihiraki/settings.ini）。
+    QCoreApplication に組織名/アプリ名を設定した後に呼ぶこと。
+    """
+    base = Path(QStandardPaths.writableLocation(QStandardPaths.StandardLocation.AppDataLocation))
+    base.mkdir(parents=True, exist_ok=True)
+    return base / "settings.ini"
+
+
+def migrate_legacy_settings(new_path: Path, legacy_dir: Optional[Path] = None):
+    """
+    旧配置（exe/スクリプトと同じフォルダ）の settings.ini を AppData へ移行する。
+    移行に成功したら旧ファイルは削除する（失敗しても起動は継続）。
+    """
+    if new_path.exists():
+        return
+    if legacy_dir is None:
+        legacy_dir = Path(sys.executable).parent if hasattr(sys, "_MEIPASS") else Path(__file__).parent
+    legacy = legacy_dir / "settings.ini"
+    if not legacy.exists():
+        return
+    try:
+        new_path.write_bytes(legacy.read_bytes())
+        legacy.unlink()
+    except Exception:
+        pass
+
+
 def main():
     set_appusermodel_id(WINDOWS_APP_ID)
 
@@ -2297,11 +2327,9 @@ def main():
     app_icon = QIcon(icon_path)
     app.setWindowIcon(app_icon)
 
-    if hasattr(sys, "_MEIPASS"):
-        _settings_dir = Path(sys.executable).parent  # exe化時はexeと同じフォルダ
-    else:
-        _settings_dir = Path(__file__).parent        # スクリプト実行時はスクリプトと同じフォルダ
-    settings = QSettings(str(_settings_dir / "settings.ini"), QSettings.Format.IniFormat)
+    settings_path = settings_file_path()
+    migrate_legacy_settings(settings_path)
+    settings = QSettings(str(settings_path), QSettings.Format.IniFormat)
 
     w = MainWindow(app_icon=app_icon, settings=settings)
     w.show()
